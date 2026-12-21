@@ -8,6 +8,7 @@ const debug_log_path = "/tmp/webtest-tool.debug.log";
 const ProbeError = error{
     UnsupportedScheme,
     MissingHost,
+    InvalidHost,
     InvalidProxy,
     InvalidPort,
     InvalidStatusLine,
@@ -245,7 +246,8 @@ fn waitReadable(stream: std.net.Stream, timeout_ms: u32) !void {
         .events = std.posix.POLL.IN,
         .revents = 0,
     }};
-    const rc = try std.posix.poll(&pfd, @intCast(timeout_ms));
+    const poll_ms: i32 = @intCast(@min(timeout_ms, @as(u32, @intCast(std.math.maxInt(i32)))));
+    const rc = try std.posix.poll(&pfd, poll_ms);
     if (rc == 0) return ProbeError.Timeout;
 }
 
@@ -287,6 +289,7 @@ fn openSocks5Stream(allocator: std.mem.Allocator, parsed: ParsedUrl, proxy_text:
     if (parsed.host.len > 255) return ProbeError.InvalidProxy;
     var request: std.ArrayList(u8) = .empty;
     defer request.deinit(allocator);
+    if (parsed.host.len == 0 or parsed.host.len > 255) return ProbeError.InvalidHost;
     try request.appendSlice(allocator, &[_]u8{ 0x05, 0x01, 0x00, 0x03, @intCast(parsed.host.len) });
     try request.appendSlice(allocator, parsed.host);
     try request.append(allocator, @intCast((parsed.port >> 8) & 0xff));
@@ -467,6 +470,34 @@ fn parseU8(text: []const u8) !u8 {
     return try std.fmt.parseInt(u8, text, 10);
 }
 
+fn parseU16(text: []const u8) !u16 {
+    return try std.fmt.parseInt(u16, text, 10);
+}
+
+fn jsonToU8(value: std.json.Value) !u8 {
+    return switch (value) {
+        .integer => |v| if (v >= 0 and v <= std.math.maxInt(u8)) @intCast(v) else error.InvalidConfig,
+        .number_string => |v| parseU8(v) catch error.InvalidConfig,
+        else => error.InvalidConfig,
+    };
+}
+
+fn jsonToU16(value: std.json.Value) !u16 {
+    return switch (value) {
+        .integer => |v| if (v >= 0 and v <= std.math.maxInt(u16)) @intCast(v) else error.InvalidConfig,
+        .number_string => |v| parseU16(v) catch error.InvalidConfig,
+        else => error.InvalidConfig,
+    };
+}
+
+fn jsonToU32(value: std.json.Value) !u32 {
+    return switch (value) {
+        .integer => |v| if (v >= 0 and v <= std.math.maxInt(u32)) @intCast(v) else error.InvalidConfig,
+        .number_string => |v| parseU32(v) catch error.InvalidConfig,
+        else => error.InvalidConfig,
+    };
+}
+
 fn parseOptionalString(allocator: std.mem.Allocator, obj: std.json.ObjectMap, key: []const u8) !?[]u8 {
     if (obj.get(key)) |value| {
         return switch (value) {
@@ -480,24 +511,16 @@ fn parseOptionalString(allocator: std.mem.Allocator, obj: std.json.ObjectMap, ke
 
 fn parseOptionalU16(obj: std.json.ObjectMap, key: []const u8) !?u16 {
     if (obj.get(key)) |value| {
-        return switch (value) {
-            .null => null,
-            .integer => |v| @as(u16, @intCast(v)),
-            .number_string => |v| @as(u16, @intCast(try parseU32(v))),
-            else => return error.InvalidConfig,
-        };
+        if (value == .null) return null;
+        return try jsonToU16(value);
     }
     return null;
 }
 
 fn parseOptionalU32(obj: std.json.ObjectMap, key: []const u8) !?u32 {
     if (obj.get(key)) |value| {
-        return switch (value) {
-            .null => null,
-            .integer => |v| @as(u32, @intCast(v)),
-            .number_string => |v| try parseU32(v),
-            else => return error.InvalidConfig,
-        };
+        if (value == .null) return null;
+        return try jsonToU32(value);
     }
     return null;
 }
@@ -660,26 +683,10 @@ fn parseConfigFile(allocator: std.mem.Allocator, path: []const u8) !WebtestConfi
         .string => |v| try allocator.dupe(u8, v),
         else => return error.InvalidConfig,
     } else null;
-    const timeout_ms = switch (obj.get("timeout_ms") orelse return error.InvalidConfig) {
-        .integer => |v| @as(u32, @intCast(v)),
-        .number_string => |v| try parseU32(v),
-        else => return error.InvalidConfig,
-    };
-    const warmup = switch (obj.get("warmup") orelse return error.InvalidConfig) {
-        .integer => |v| @as(u8, @intCast(v)),
-        .number_string => |v| try parseU8(v),
-        else => return error.InvalidConfig,
-    };
-    const attempts = switch (obj.get("attempts") orelse return error.InvalidConfig) {
-        .integer => |v| @as(u8, @intCast(v)),
-        .number_string => |v| try parseU8(v),
-        else => return error.InvalidConfig,
-    };
-    const concurrency = switch (obj.get("concurrency") orelse return error.InvalidConfig) {
-        .integer => |v| @as(u16, @intCast(v)),
-        .number_string => |v| @as(u16, @intCast(try parseU32(v))),
-        else => return error.InvalidConfig,
-    };
+    const timeout_ms = try jsonToU32(obj.get("timeout_ms") orelse return error.InvalidConfig);
+    const warmup = try jsonToU8(obj.get("warmup") orelse return error.InvalidConfig);
+    const attempts = try jsonToU8(obj.get("attempts") orelse return error.InvalidConfig);
+    const concurrency = try jsonToU16(obj.get("concurrency") orelse return error.InvalidConfig);
 
     const ParsedPlan = try parseTargetsPlan(allocator, obj, concurrency);
 
@@ -723,11 +730,7 @@ fn parseTargetConfig(allocator: std.mem.Allocator, item: std.json.Value, group_n
         },
         .identity = identity,
         .group = try allocator.dupe(u8, group_name),
-        .test_port = switch (tobj.get("test_port") orelse return error.InvalidConfig) {
-            .integer => |v| @as(u16, @intCast(v)),
-            .number_string => |v| @as(u16, @intCast(try parseU32(v))),
-            else => return error.InvalidConfig,
-        },
+        .test_port = try jsonToU16(tobj.get("test_port") orelse return error.InvalidConfig),
         .start_script = try parseOptionalString(allocator, tobj, "start_script"),
         .stop_script = try parseOptionalString(allocator, tobj, "stop_script"),
         .wait_port = try parseOptionalU16(tobj, "wait_port"),
@@ -1156,17 +1159,17 @@ fn handleCommand(allocator: std.mem.Allocator, state: *State, command: []const u
         state.mutex.lock();
         defer state.mutex.unlock();
         const cfg = state.config;
-        return try std.fmt.allocPrint(
-            allocator,
-            "{{\"phase\":\"{s}\",\"active\":{s},\"stop_requested\":{s},\"batch_id\":\"{s}\",\"targets\":{d}}}\n",
-            .{
-                @tagName(state.phase),
-                if (state.worker_active) "true" else "false",
-                if (state.stop_requested) "true" else "false",
-                if (cfg) |cfgv| cfgv.batch_id else "",
-                if (cfg) |cfgv| cfgv.targets.len else 0,
-            },
-        );
+        var out_writer: std.Io.Writer.Allocating = .init(allocator);
+        errdefer out_writer.deinit();
+        try std.json.Stringify.value(.{
+            .phase = @tagName(state.phase),
+            .active = state.worker_active,
+            .stop_requested = state.stop_requested,
+            .batch_id = if (cfg) |cfgv| cfgv.batch_id else "",
+            .targets = if (cfg) |cfgv| cfgv.targets.len else 0,
+        }, .{}, &out_writer.writer);
+        try out_writer.writer.writeByte('\n');
+        return try out_writer.toOwnedSlice();
     }
 
     if (std.mem.eql(u8, verb, "stop")) {
@@ -1306,4 +1309,43 @@ pub fn main() !void {
     }
 
     try runWebtestd(allocator, socket_path);
+}
+
+test "json integer helpers reject negative and overflowing values" {
+    try std.testing.expectEqual(@as(u8, 255), try jsonToU8(.{ .integer = 255 }));
+    try std.testing.expectError(error.InvalidConfig, jsonToU8(.{ .integer = -1 }));
+    try std.testing.expectError(error.InvalidConfig, jsonToU8(.{ .integer = 256 }));
+    try std.testing.expectEqual(@as(u16, 65535), try jsonToU16(.{ .integer = 65535 }));
+    try std.testing.expectError(error.InvalidConfig, jsonToU16(.{ .integer = -5 }));
+    try std.testing.expectError(error.InvalidConfig, jsonToU16(.{ .integer = 70000 }));
+    try std.testing.expectError(error.InvalidConfig, jsonToU16(.{ .number_string = "70000" }));
+    try std.testing.expectError(error.InvalidConfig, jsonToU32(.{ .integer = -1 }));
+    try std.testing.expectError(error.InvalidConfig, jsonToU32(.{ .integer = @as(i64, std.math.maxInt(u32)) + 1 }));
+}
+
+test "handleCommand status escapes batch_id in JSON" {
+    const allocator = std.testing.allocator;
+    var state = State{ .allocator = allocator };
+    defer state.clear();
+    state.config = .{
+        .batch_id = try allocator.dupe(u8, "b\"1\\x\n"),
+        .url = try allocator.dupe(u8, "http://example.com"),
+        .timeout_ms = 1000,
+        .warmup = 0,
+        .attempts = 1,
+        .concurrency = 1,
+        .output_json = try allocator.dupe(u8, ""),
+        .output_stream = try allocator.dupe(u8, ""),
+        .legacy_result_file = null,
+        .legacy_stream_file = null,
+        .legacy_emit_stop = false,
+        .runtime_root = null,
+        .groups = try allocator.alloc(GroupConfig, 0),
+        .targets = try allocator.alloc(TargetConfig, 0),
+    };
+    const resp = try handleCommand(allocator, &state, "status");
+    defer allocator.free(resp);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, std.mem.trimRight(u8, resp, "\n"), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("b\"1\\x\n", parsed.value.object.get("batch_id").?.string);
 }
