@@ -276,6 +276,7 @@ fn openProxyStream(proxy: ProxyEndpoint) !std.net.Stream {
 }
 
 fn openSocks5Stream(allocator: std.mem.Allocator, parsed: ParsedUrl, proxy_text: []const u8, timeout_ms: u32) !OpenedStream {
+    if (parsed.host.len == 0 or parsed.host.len > 255) return ProbeError.InvalidHost;
     const proxy = try parseProxyEndpoint(proxy_text);
     var stream = try openProxyStream(proxy);
     errdefer stream.close();
@@ -286,10 +287,8 @@ fn openSocks5Stream(allocator: std.mem.Allocator, parsed: ParsedUrl, proxy_text:
     if (greeting[0] != 0x05) return ProbeError.SocksVersion;
     if (greeting[1] != 0x00) return ProbeError.SocksAuth;
 
-    if (parsed.host.len > 255) return ProbeError.InvalidProxy;
     var request: std.ArrayList(u8) = .empty;
     defer request.deinit(allocator);
-    if (parsed.host.len == 0 or parsed.host.len > 255) return ProbeError.InvalidHost;
     try request.appendSlice(allocator, &[_]u8{ 0x05, 0x01, 0x00, 0x03, @intCast(parsed.host.len) });
     try request.appendSlice(allocator, parsed.host);
     try request.append(allocator, @intCast((parsed.port >> 8) & 0xff));
@@ -310,7 +309,7 @@ fn openSocks5Stream(allocator: std.mem.Allocator, parsed: ParsedUrl, proxy_text:
             var size_buf: [1]u8 = undefined;
             try readExactTimeout(stream, &size_buf, timeout_ms);
             const host_len = size_buf[0];
-            const skip = try allocator.alloc(u8, host_len + 2);
+            const skip = try allocator.alloc(u8, @as(usize, host_len) + 2);
             defer allocator.free(skip);
             try readExactTimeout(stream, skip, timeout_ms);
         },
